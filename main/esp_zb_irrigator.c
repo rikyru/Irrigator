@@ -10,6 +10,7 @@
 #include "ha/esp_zigbee_ha_standard.h"
 #include "esp_check.h"
 #include "esp_ota_ops.h"
+#include <stdlib.h>
 
 #include "esp_zb_irrigator.h"
 #include "pump_driver.h"
@@ -24,7 +25,7 @@ static int64_t steering_start_time = 0;
 static volatile uint16_t update_interval_s = DEFAULT_INTERVAL_S;
 
 static const ultrasonic_t tank1 = { .trig = TANK1_TRIG_GPIO, .echo = TANK1_ECHO_GPIO };
-static const ultrasonic_t tank2 = { .trig = TANK2_TRIG_GPIO, .echo = TANK2_ECHO_GPIO };
+static const ultrasonic_t tank2 __attribute__((unused)) = { .trig = TANK2_TRIG_GPIO, .echo = TANK2_ECHO_GPIO };
 
 /* ---------------- GPIO bring-up: antenna + button ---------------- */
 static void configure_static_gpios(void)
@@ -113,8 +114,20 @@ static esp_err_t zb_ota_value_handler(esp_zb_zcl_ota_upgrade_value_message_t msg
         break;
     case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_RECEIVE:
         if (msg.payload_size && msg.payload) {
-            ret = esp_ota_write(ota_handle, msg.payload, msg.payload_size);
-            ota_received += msg.payload_size;
+            const uint8_t *p = msg.payload;
+            uint32_t n = msg.payload_size;
+            /* The stack hands over everything after the OTA file header, i.e. a standard image
+               starts with the 6-byte sub-element header (tag u16 + length u32) before the app.
+               1.0.0.0 wrote it into flash -> esp_ota_write rejected it (INVALID_IMAGE).
+               Skip it if present; a raw image (first byte 0xE9) is written as is. */
+            if (ota_received == 0 && n >= 6 && p[0] != 0xE9) {
+                ESP_LOGI(TAG, "OTA sub-element tag 0x%04x len %lu", p[0] | (p[1] << 8),
+                         (unsigned long)(p[2] | (p[3] << 8) | (p[4] << 16) | ((uint32_t)p[5] << 24)));
+                p += 6; n -= 6;
+                ota_received += 6;
+            }
+            if (n) ret = esp_ota_write(ota_handle, p, n);
+            ota_received += n;
         }
         break;
     case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_APPLY:
@@ -271,13 +284,25 @@ static float tank1_liters(float distance_m)
     return (TANK1_SIDE_CM * TANK1_SIDE_CM * level_cm) / 1000.0f;
 }
 
+/* Tank1 samples of the current interval. The old mean was pulled by single bad echoes
+   (HC-SR04 early reflections / busy-wait preempted by the radio): +-1.2 L jumps in HA.
+   Now: drop out-of-range distances, publish the MEDIAN. Static: up to MAX_INTERVAL_S floats. */
+static float tank1_samples[MAX_INTERVAL_S];
+
+static int cmp_float(const void *a, const void *b)
+{
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
 /* ---------------- Sensor / safety task (1 Hz) ---------------- */
 static void housekeeping_task(void *arg)
 {
     ultrasonic_init(&tank1);
+#if TANK2_ENABLED
     ultrasonic_init(&tank2);
+#endif
 
-    float tank1_sum = 0.0f;     /* averaged over the interval (yaml: tank1_sum/count) */
     int   tank1_count = 0;
     float tank2_last = NAN;     /* most recent distance */
     int   elapsed_s = 0;
@@ -286,15 +311,22 @@ static void housekeeping_task(void *arg)
         pump_driver_tick();
 
         float d1 = ultrasonic_measure_m(&tank1);
+        if (!isnan(d1) && d1 >= TANK1_MIN_DIST_M && d1 <= TANK1_HEIGHT_M + 0.05f
+            && tank1_count < MAX_INTERVAL_S) {
+            tank1_samples[tank1_count++] = tank1_liters(d1);
+        }
+#if TANK2_ENABLED
         float d2 = ultrasonic_measure_m(&tank2);
-        if (!isnan(d1)) { tank1_sum += tank1_liters(d1); tank1_count++; }
         if (!isnan(d2)) { tank2_last = d2; }
+#endif
 
         if (++elapsed_s >= update_interval_s) {
             bool publish = false;
             if (tank1_count > 0) {
-                float liters = tank1_sum / tank1_count;
-                ESP_LOGI(TAG, "Tank1 -> %.1f L (avg of %d)", liters, tank1_count);
+                qsort(tank1_samples, tank1_count, sizeof(float), cmp_float);
+                float liters = (tank1_count % 2) ? tank1_samples[tank1_count / 2]
+                    : 0.5f * (tank1_samples[tank1_count / 2 - 1] + tank1_samples[tank1_count / 2]);
+                ESP_LOGI(TAG, "Tank1 -> %.1f L (median of %d)", liters, tank1_count);
                 pub_tank1_liters = liters;
                 pub_tank1_pending = true;
                 publish = true;
@@ -308,7 +340,6 @@ static void housekeeping_task(void *arg)
             if (publish) {
                 esp_zb_scheduler_alarm(zb_publish_cb, 0, 0);
             }
-            tank1_sum = 0.0f;
             tank1_count = 0;
             elapsed_s = 0;
         }

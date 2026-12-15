@@ -93,10 +93,28 @@ change the partition table/bootloader and the layouts are incompatible.
   `esp_zb_irrigator.h`): `OTA_MANUFACTURER 0x131B`,
   `OTA_IMAGE_TYPE 0x1011`, `OTA_FILE_VERSION`. **Bump `OTA_FILE_VERSION`
   every release** or the client won't accept the image.
-- Generate the `.ota` from the built `.bin` with the esp-zigbee tool, e.g.:
-  `python managed_components/espressif__esp-zigbee-lib/.../image_builder_tool.py`
-  (or `zigpy ota`), then drop it in Z2M's OTA index. Confirm exact tool
-  path at build time.
+- Generate the `.ota` from the built `.bin` with `tools/make_ota.py`
+  (the esp-zigbee image builder is not in managed_components):
+  `python3 tools/make_ota.py build/Irrigator.bin build/irrigator_X.ota --manuf 0x131B --type 0x1011 --version 0x0100000N`
+- Push it from Z2M 2.x without any index/config: copy it into the Z2M data dir
+  (`~/zigbee2mqtt/ota/`) and publish to `zigbee2mqtt/bridge/request/device/ota_update/update`
+  `{"id":"smart_irrigator_zb","url":"/app/data/ota/irrigator_X.ota"}`.
+  `tools/ota_retry.sh` does this and retries until it succeeds.
+- **1.0.0.0 had an OTA bug**: the stack passes the 6-byte sub-element header
+  (tag+length) to the RECEIVE callback and 1.0.0.0 wrote it into flash ->
+  `INVALID_IMAGE`. Fixed in 1.0.0.1 (header skipped if first byte != 0xE9).
+  Updating a 1.0.0.0 device needs `make_ota.py --raw` (app right after the
+  OTA header). From 1.0.0.1 on, use the normal (non-raw) file.
+- OTA is slow and sometimes stalls: the client asks 50-byte blocks (~180 B/s,
+  ~70 min for 750 KB) and on 2026-12-15 it stopped asking twice (at 65% and 40%,
+  no error, device kept running) before the 3rd attempt succeeded (4160 s).
+  Just retry; a failed transfer never touches the running slot.
+
+## Changelog
+- **1.0.0.1** (2026-12-15, OTA): tank1 = MEDIAN of the interval samples with
+  out-of-range distances dropped (the mean jumped +-1.2 L on single bad echoes;
+  now +-0.02 L); tank2 not measured (`TANK2_ENABLED 0`, sensor never mounted,
+  EP 13 kept); OTA sub-element header fix.
 
 **Requires the dual-slot partition table** (`ota_0`/`ota_1`/`otadata`)
 and `CONFIG_ESPTOOLPY_FLASHSIZE_4MB` — see below.

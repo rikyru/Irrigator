@@ -20,7 +20,7 @@
 
 /* OTA Upgrade (client) — the genOta cluster lives on the pump1 endpoint.
    manufacturer/image-type must match the .ota file generated for Z2M. */
-#define OTA_FILE_VERSION        0x01000000  /* running firmware version */
+#define OTA_FILE_VERSION        0x01000001  /* running firmware version (1.0.0.1: tank1 median, tank2 off) */
 #define OTA_MANUFACTURER        0x131B      /* must match .ota header */
 #define OTA_IMAGE_TYPE          0x1011      /* product image id */
 #define OTA_HW_VERSION          0x0101
@@ -43,6 +43,8 @@
 /* Tank geometry (tank1) — from ESPHome yaml */
 #define TANK1_HEIGHT_M      0.535f  /* sensor mounted at 53.5 cm */
 #define TANK1_SIDE_CM       35.0f   /* square base, internal */
+#define TANK1_MIN_DIST_M    0.03f   /* closer echoes are bogus (HC-SR04 min ~2 cm) */
+#define TANK2_ENABLED       0       /* tank2 sensor not mounted: skip it (endpoint 13 kept) */
 
 /* Pump safety: auto-off after this many ms (30 min) */
 #define PUMP_MAX_ON_MS      (30UL * 60UL * 1000UL)
